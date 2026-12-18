@@ -122,6 +122,7 @@ jobs:
               android:accessibilityEventTypes="typeWindowStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
               android:description="@string/service_desc"
               android:notificationTimeout="100" />
           GAMEAI_EOF
@@ -227,15 +228,18 @@ jobs:
           import android.accessibilityservice.AccessibilityService
           import android.accessibilityservice.GestureDescription
           import android.content.Intent
+          import android.graphics.Bitmap
           import android.graphics.Color
           import android.graphics.Path
           import android.graphics.PixelFormat
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.os.Build
           import android.os.Handler
           import android.os.Looper
           import android.os.SystemClock
           import android.util.DisplayMetrics
+          import android.view.Display
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
@@ -245,6 +249,7 @@ jobs:
           import android.widget.LinearLayout
           import android.widget.TextView
           import android.widget.Toast
+          import java.util.concurrent.Executors
           import kotlin.math.abs
 
           class TapService : AccessibilityService() {
@@ -259,6 +264,9 @@ jobs:
               private var panel: MaxHeightScrollView? = null
               private var list: LinearLayout? = null
               private var recordView: FrameLayout? = null
+              private val worker = Executors.newSingleThreadExecutor()
+              private var eyesOn = false
+              private var debugView: DebugView? = null
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
@@ -271,6 +279,7 @@ jobs:
               override fun onInterrupt() {}
 
               override fun onUnbind(intent: Intent?): Boolean {
+                  stopEyes()
                   hideBubble()
                   instance = null
                   return super.onUnbind(intent)
@@ -414,6 +423,7 @@ jobs:
               }
 
               private fun hideBubble() {
+                  stopEyes()
                   removeOverlay(root)
                   root = null
                   panel = null
@@ -468,6 +478,11 @@ jobs:
                   })
                   l.addView(item("● Record new combo") { startRecording() })
                   l.addView(item("⚙ Calibrate buttons (optional)") { startCalibration() })
+                  l.addView(item(if (eyesOn) "Eyes: ON  (tap to turn off)" else "Eyes: OFF  (tap to turn on)") {
+                      panel?.visibility = View.GONE
+                      if (eyesOn) stopEyes() else startEyes()
+                  })
+                  l.addView(item("Pick team colours") { startColorPick() })
                   if (LayoutStore.isCustom(this)) {
                       l.addView(item("↺ Use default button positions") {
                           LayoutStore.reset(this)
@@ -595,6 +610,158 @@ jobs:
                   combos.add(Combo(name, steps.toList()))
                   ComboStore.save(this, combos)
                   Toast.makeText(this, "Saved: " + name, Toast.LENGTH_SHORT).show()
+              }
+
+              // ---------- eyes (screen reading) ----------
+
+              private fun restoreAlpha() {
+                  root?.alpha = 1f
+                  debugView?.alpha = 1f
+              }
+
+              // Takes a screenshot (needs Android 11+). onPixels runs on a background thread,
+              // onFail runs on the main thread.
+              private fun grabFrame(onPixels: (IntArray, Int, Int) -> Unit, onFail: () -> Unit) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                      onFail()
+                      return
+                  }
+                  root?.alpha = 0f
+                  debugView?.alpha = 0f
+                  uiHandler.postDelayed({
+                      takeScreenshot(
+                          Display.DEFAULT_DISPLAY,
+                          worker,
+                          object : AccessibilityService.TakeScreenshotCallback {
+                              override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                                  var pixels: IntArray? = null
+                                  var w = 0
+                                  var h = 0
+                                  try {
+                                      val hb = result.hardwareBuffer
+                                      val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                                      if (hw != null) {
+                                          val bmp = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                          if (bmp != null) {
+                                              w = bmp.width
+                                              h = bmp.height
+                                              val arr = IntArray(w * h)
+                                              bmp.getPixels(arr, 0, w, 0, 0, w, h)
+                                              pixels = arr
+                                              bmp.recycle()
+                                          }
+                                          hw.recycle()
+                                      }
+                                      hb.close()
+                                  } catch (e: Exception) {
+                                  }
+                                  uiHandler.post { restoreAlpha() }
+                                  val got = pixels
+                                  if (got != null) {
+                                      onPixels(got, w, h)
+                                  } else {
+                                      uiHandler.post { onFail() }
+                                  }
+                              }
+
+                              override fun onFailure(errorCode: Int) {
+                                  uiHandler.post {
+                                      restoreAlpha()
+                                      onFail()
+                                  }
+                              }
+                          }
+                      )
+                  }, 45L)
+              }
+
+              private fun startEyes() {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                      Toast.makeText(this, "Eyes need Android 11 or newer", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (eyesOn) return
+                  val dv = DebugView(this)
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  wm.addView(dv, p)
+                  debugView = dv
+                  eyesOn = true
+                  eyesTick()
+              }
+
+              private fun stopEyes() {
+                  eyesOn = false
+                  removeOverlay(debugView)
+                  debugView = null
+              }
+
+              private fun eyesTick() {
+                  if (!eyesOn) return
+                  val mate = VisionStore.mate(this)
+                  val opp = VisionStore.opp(this)
+                  grabFrame({ px, w, h ->
+                      val det = Vision.analyze(px, w, h, mate, opp)
+                      uiHandler.post {
+                          val dv = debugView
+                          if (dv != null) {
+                              dv.det = det
+                              dv.status = "Me: " + (if (det.me != null) "yes" else "no") +
+                                  "   Ball: " + (if (det.ball != null) "yes" else "no") +
+                                  "   Mates: " + det.mates.size +
+                                  "   Opp: " + det.opps.size
+                              dv.invalidate()
+                          }
+                          uiHandler.postDelayed({ eyesTick() }, 120L)
+                      }
+                  }, {
+                      val dv = debugView
+                      if (dv != null) {
+                          dv.status = "No screenshot (needs Android 11+)"
+                          dv.invalidate()
+                      }
+                      uiHandler.postDelayed({ eyesTick() }, 200L)
+                  })
+              }
+
+              private fun grabColor(x: Float, y: Float, cb: (Int?) -> Unit) {
+                  grabFrame({ px, w, h ->
+                      val c = Vision.sampleColor(px, w, h, x.toInt(), y.toInt(), (h * 0.045f).toInt())
+                      uiHandler.post { cb(c) }
+                  }, {
+                      cb(null)
+                  })
+              }
+
+              private fun startColorPick() {
+                  panel?.visibility = View.GONE
+                  val wasOn = eyesOn
+                  if (wasOn) stopEyes()
+                  root?.visibility = View.INVISIBLE
+                  captureTap("Step 1 of 2: at kick-off (players standing still), TAP a TEAMMATE's shirt") { x1, y1 ->
+                      grabColor(x1, y1) { c1 ->
+                          captureTap("Step 2 of 2: TAP an OPPONENT's shirt") { x2, y2 ->
+                              grabColor(x2, y2) { c2 ->
+                                  root?.visibility = View.VISIBLE
+                                  if (c1 == null || c2 == null) {
+                                      Toast.makeText(this, "Could not read the colours. Try again.", Toast.LENGTH_LONG).show()
+                                  } else {
+                                      VisionStore.save(this, c1, c2)
+                                      Toast.makeText(this, "Team colours saved", Toast.LENGTH_LONG).show()
+                                  }
+                                  if (wasOn) startEyes()
+                              }
+                          }
+                      }
+                  }
               }
 
               // ---------- calibration (optional) ----------
@@ -1026,6 +1193,349 @@ jobs:
                           listOf(tap(l.leftX, l.leftY, 0L, 50L), tap(l.leftX, l.leftY, 130L, 50L))
                       )
                   )
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/Vision.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.view.View
+          import kotlin.math.abs
+
+          data class Obj(val x: Float, val y: Float, val w: Float, val h: Float)
+
+          data class Detection(
+              val me: Obj?,
+              val ball: Obj?,
+              val mates: List<Obj>,
+              val opps: List<Obj>
+          )
+
+          object VisionStore {
+              private const val PREFS = "vision"
+
+              fun mate(ctx: Context): Int? {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return if (p.getBoolean("ok", false)) p.getInt("mate", 0) else null
+              }
+
+              fun opp(ctx: Context): Int? {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return if (p.getBoolean("ok", false)) p.getInt("opp", 0) else null
+              }
+
+              fun save(ctx: Context, mate: Int, opp: Int) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putBoolean("ok", true)
+                      .putInt("mate", mate)
+                      .putInt("opp", opp)
+                      .apply()
+              }
+          }
+
+          object Vision {
+              private const val STEP = 2
+              private const val GREEN = 3
+
+              private fun isGreen(r: Int, g: Int, b: Int): Boolean =
+                  g > 60 && g > r + 22 && g > b + 22
+
+              // Most common non-grass colour around a point (used to learn a team's shirt colour).
+              fun sampleColor(px: IntArray, w: Int, h: Int, cx: Int, cy: Int, radius: Int): Int? {
+                  val counts = IntArray(512)
+                  val sumR = IntArray(512)
+                  val sumG = IntArray(512)
+                  val sumB = IntArray(512)
+                  var total = 0
+                  val y0 = maxOf(0, cy - radius)
+                  val y1 = minOf(h - 1, cy + radius)
+                  val x0 = maxOf(0, cx - radius)
+                  val x1 = minOf(w - 1, cx + radius)
+                  for (y in y0..y1) {
+                      for (x in x0..x1) {
+                          val dx = x - cx
+                          val dy = y - cy
+                          if (dx * dx + dy * dy > radius * radius) continue
+                          val c = px[y * w + x]
+                          val r = (c shr 16) and 255
+                          val g = (c shr 8) and 255
+                          val b = c and 255
+                          if (isGreen(r, g, b)) continue
+                          val bin = ((r shr 5) shl 6) or ((g shr 5) shl 3) or (b shr 5)
+                          counts[bin]++
+                          sumR[bin] += r
+                          sumG[bin] += g
+                          sumB[bin] += b
+                          total++
+                      }
+                  }
+                  if (total < 10) return null
+                  var best = 0
+                  for (i in 1 until 512) {
+                      if (counts[i] > counts[best]) best = i
+                  }
+                  val n = counts[best]
+                  if (n == 0) return null
+                  return (0xFF shl 24) or ((sumR[best] / n) shl 16) or ((sumG[best] / n) shl 8) or (sumB[best] / n)
+              }
+
+              // Finds blobs of one class. Each result is [minX, minY, maxX, maxY, area] in grid cells.
+              private fun components(
+                  cls: ByteArray, gw: Int, gh: Int, target: Int, minArea: Int, maxArea: Int
+              ): List<IntArray> {
+                  val seen = BooleanArray(gw * gh)
+                  val stack = IntArray(gw * gh)
+                  val out = ArrayList<IntArray>()
+                  val t = target.toByte()
+                  for (start in 0 until gw * gh) {
+                      if (seen[start] || cls[start] != t) continue
+                      var sp = 0
+                      stack[sp] = start
+                      sp++
+                      seen[start] = true
+                      var minX = gw
+                      var maxX = 0
+                      var minY = gh
+                      var maxY = 0
+                      var area = 0
+                      while (sp > 0) {
+                          sp--
+                          val cur = stack[sp]
+                          val cx = cur % gw
+                          val cy = cur / gw
+                          area++
+                          if (cx < minX) minX = cx
+                          if (cx > maxX) maxX = cx
+                          if (cy < minY) minY = cy
+                          if (cy > maxY) maxY = cy
+                          if (cx > 0) {
+                              val n = cur - 1
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                          if (cx < gw - 1) {
+                              val n = cur + 1
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                          if (cy > 0) {
+                              val n = cur - gw
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                          if (cy < gh - 1) {
+                              val n = cur + gw
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                      }
+                      if (area >= minArea && area <= maxArea) {
+                          out.add(intArrayOf(minX, minY, maxX, maxY, area))
+                      }
+                  }
+                  return out
+              }
+
+              // How much of the border around a blob is grass (objects on the pitch are surrounded by grass).
+              private fun greenRatio(cls: ByteArray, gw: Int, gh: Int, c: IntArray, pad: Int): Float {
+                  var total = 0
+                  var green = 0
+                  val x0 = c[0] - pad
+                  val y0 = c[1] - pad
+                  val x1 = c[2] + pad
+                  val y1 = c[3] + pad
+                  for (x in x0..x1) {
+                      for (k in 0..1) {
+                          val y = if (k == 0) y0 else y1
+                          if (x >= 0 && x < gw && y >= 0 && y < gh) {
+                              total++
+                              if (cls[y * gw + x].toInt() == GREEN) green++
+                          }
+                      }
+                  }
+                  for (y in y0..y1) {
+                      for (k in 0..1) {
+                          val x = if (k == 0) x0 else x1
+                          if (x >= 0 && x < gw && y >= 0 && y < gh) {
+                              total++
+                              if (cls[y * gw + x].toInt() == GREEN) green++
+                          }
+                      }
+                  }
+                  return if (total == 0) 0f else green.toFloat() / total
+              }
+
+              private fun obj(c: IntArray, grow: Float): Obj = Obj(
+                  (c[0] + c[2] + 1) * STEP / 2f,
+                  (c[1] + c[3] + 1) * STEP / 2f,
+                  (c[2] - c[0] + 1) * STEP + grow,
+                  (c[3] - c[1] + 1) * STEP + grow
+              )
+
+              private fun teamBoxes(cls: ByteArray, gw: Int, gh: Int, target: Int): List<Obj> {
+                  val found = ArrayList<IntArray>()
+                  for (c in components(cls, gw, gh, target, 10, 1200)) {
+                      val bw = c[2] - c[0] + 1
+                      val bh = c[3] - c[1] + 1
+                      if (bw < 3 || bh < 4) continue
+                      if (bh > gh / 3) continue
+                      val ratio = bh.toFloat() / bw
+                      if (ratio < 0.5f || ratio > 4.5f) continue
+                      if (greenRatio(cls, gw, gh, c, 3) < 0.25f) continue
+                      found.add(c)
+                  }
+                  found.sortByDescending { it[4] }
+                  val out = ArrayList<Obj>()
+                  for (c in found) {
+                      if (out.size >= 12) break
+                      out.add(obj(c, 8f))
+                  }
+                  return out
+              }
+
+              fun analyze(px: IntArray, w: Int, h: Int, mate: Int?, opp: Int?): Detection {
+                  val gw = w / STEP
+                  val gh = h / STEP
+                  val cls = ByteArray(gw * gh)
+
+                  val hasMate = mate != null
+                  val hasOpp = opp != null
+                  val mr = if (mate != null) (mate shr 16) and 255 else 0
+                  val mg = if (mate != null) (mate shr 8) and 255 else 0
+                  val mb = if (mate != null) mate and 255 else 0
+                  val orr = if (opp != null) (opp shr 16) and 255 else 0
+                  val og = if (opp != null) (opp shr 8) and 255 else 0
+                  val ob = if (opp != null) opp and 255 else 0
+                  val limit = 60 * 60
+
+                  // areas to ignore: scoreboard (top), buttons (bottom right), right edge
+                  val top = (gh * 0.08f).toInt()
+                  val ctrlX = (gw * 0.66f).toInt()
+                  val ctrlY = (gh * 0.50f).toInt()
+                  val edgeX = (gw * 0.97f).toInt()
+
+                  for (gy in 0 until gh) {
+                      val rowBase = gy * STEP * w
+                      for (gx in 0 until gw) {
+                          val c = px[rowBase + gx * STEP]
+                          val r = (c shr 16) and 255
+                          val g = (c shr 8) and 255
+                          val b = c and 255
+                          var k = 0
+                          if (isGreen(r, g, b)) {
+                              k = GREEN
+                          } else if (b > 170 && g > 150 && r < 120 && b - r > 90 && g - r > 60) {
+                              k = 1
+                          } else if (r > 205 && g > 205 && b > 205) {
+                              k = 2
+                          } else {
+                              if (hasMate) {
+                                  val dr = r - mr
+                                  val dg = g - mg
+                                  val db = b - mb
+                                  if (dr * dr + dg * dg + db * db < limit) k = 4
+                              }
+                              if (k == 0 && hasOpp) {
+                                  val dr = r - orr
+                                  val dg = g - og
+                                  val db = b - ob
+                                  if (dr * dr + dg * dg + db * db < limit) k = 5
+                              }
+                          }
+                          if (k != 0 && k != GREEN) {
+                              if (gy < top || (gx > ctrlX && gy > ctrlY) || gx > edgeX) k = 0
+                          }
+                          cls[gy * gw + gx] = k.toByte()
+                      }
+                  }
+
+                  // me: the cyan marker above the player I control
+                  var me: Obj? = null
+                  var bestMe: IntArray? = null
+                  for (c in components(cls, gw, gh, 1, 3, 500)) {
+                      val cur = bestMe
+                      if (cur == null || c[4] > cur[4]) bestMe = c
+                  }
+                  val bm = bestMe
+                  if (bm != null) {
+                      val mx = (bm[0] + bm[2] + 1) * STEP / 2f
+                      val my = (bm[3] + 1) * STEP + h * 0.055f
+                      me = Obj(mx, my, h * 0.07f, h * 0.14f)
+                  }
+
+                  // ball: small round white blob on grass
+                  var ball: Obj? = null
+                  var bestScore = 0f
+                  for (c in components(cls, gw, gh, 2, 3, 80)) {
+                      val bw = c[2] - c[0] + 1
+                      val bh = c[3] - c[1] + 1
+                      if (bw > 14 || bh > 14) continue
+                      val aspect = bw.toFloat() / bh
+                      if (aspect < 0.5f || aspect > 2.0f) continue
+                      val fill = c[4].toFloat() / (bw * bh)
+                      if (fill < 0.45f) continue
+                      val gr = greenRatio(cls, gw, gh, c, 2)
+                      if (gr < 0.5f) continue
+                      val score = fill + gr - abs(aspect - 1f) * 0.5f
+                      if (score > bestScore) {
+                          bestScore = score
+                          ball = obj(c, 16f)
+                      }
+                  }
+
+                  val mates = if (hasMate) teamBoxes(cls, gw, gh, 4) else ArrayList<Obj>()
+                  val opps = if (hasOpp) teamBoxes(cls, gw, gh, 5) else ArrayList<Obj>()
+                  return Detection(me, ball, mates, opps)
+              }
+          }
+
+          class DebugView(ctx: Context) : View(ctx) {
+              var det: Detection? = null
+              var status: String = ""
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val text = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              init {
+                  paint.style = Paint.Style.STROKE
+                  paint.strokeWidth = 4f
+                  text.textSize = 34f
+                  text.color = Color.WHITE
+                  text.setShadowLayer(5f, 0f, 0f, Color.BLACK)
+              }
+
+              private fun box(c: Canvas, o: Obj, color: Int) {
+                  paint.color = color
+                  c.drawRect(o.x - o.w / 2f, o.y - o.h / 2f, o.x + o.w / 2f, o.y + o.h / 2f, paint)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val d = det
+                  if (d != null) {
+                      for (o in d.mates) box(canvas, o, 0xFFFFEB3B.toInt())
+                      for (o in d.opps) box(canvas, o, 0xFFFF1744.toInt())
+                      val b = d.ball
+                      if (b != null) box(canvas, b, 0xFFFF9800.toInt())
+                      val m = d.me
+                      if (m != null) box(canvas, m, 0xFFFF00FF.toInt())
+                  }
+                  canvas.drawText(status, 24f, 60f, text)
               }
           }
           GAMEAI_EOF
