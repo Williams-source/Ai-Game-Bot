@@ -1,4 +1,5 @@
-name: Build APK
+
+  name: Build APK
 on:
   push:
   workflow_dispatch:
@@ -717,7 +718,8 @@ jobs:
                               dv.status = "Me: " + (if (det.me != null) "yes" else "no") +
                                   "   Ball: " + (if (det.ball != null) "yes" else "no") +
                                   "   Mates: " + det.mates.size +
-                                  "   Opp: " + det.opps.size
+                                  "   Opp: " + det.opps.size +
+                                  "   Unsure: " + det.others.size
                               dv.invalidate()
                           }
                           uiHandler.postDelayed({ eyesTick() }, 120L)
@@ -1213,7 +1215,8 @@ jobs:
               val me: Obj?,
               val ball: Obj?,
               val mates: List<Obj>,
-              val opps: List<Obj>
+              val opps: List<Obj>,
+              val others: List<Obj>
           )
 
           object VisionStore {
@@ -1241,9 +1244,11 @@ jobs:
           object Vision {
               private const val STEP = 2
               private const val GREEN = 3
+              private const val BLOB = 7
 
+              // Grass in light, shade and deep shadow (green is the strongest channel, blue is low).
               private fun isGreen(r: Int, g: Int, b: Int): Boolean =
-                  g > 60 && g > r + 22 && g > b + 22
+                  g > 22 && g >= r - 8 && g > b + 14
 
               // Most common non-grass colour around a point (used to learn a team's shirt colour).
               fun sampleColor(px: IntArray, w: Int, h: Int, cx: Int, cy: Int, radius: Int): Int? {
@@ -1353,6 +1358,42 @@ jobs:
                   return out
               }
 
+              // Removes thin things (pitch lines, text) from a mask.
+              private fun erode(src: BooleanArray, gw: Int, gh: Int): BooleanArray {
+                  val out = BooleanArray(gw * gh)
+                  for (y in 1 until gh - 1) {
+                      for (x in 1 until gw - 1) {
+                          val i = y * gw + x
+                          if (src[i] && src[i - 1] && src[i + 1] && src[i - gw] && src[i + gw] &&
+                              src[i - gw - 1] && src[i - gw + 1] && src[i + gw - 1] && src[i + gw + 1]
+                          ) {
+                              out[i] = true
+                          }
+                      }
+                  }
+                  return out
+              }
+
+              private fun dilate(src: BooleanArray, gw: Int, gh: Int): BooleanArray {
+                  val out = BooleanArray(gw * gh)
+                  for (y in 0 until gh) {
+                      for (x in 0 until gw) {
+                          if (src[y * gw + x]) {
+                              for (dy in -1..1) {
+                                  for (dx in -1..1) {
+                                      val yy = y + dy
+                                      val xx = x + dx
+                                      if (xx >= 0 && xx < gw && yy >= 0 && yy < gh) {
+                                          out[yy * gw + xx] = true
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  return out
+              }
+
               // How much of the border around a blob is grass (objects on the pitch are surrounded by grass).
               private fun greenRatio(cls: ByteArray, gw: Int, gh: Int, c: IntArray, pad: Int): Float {
                   var total = 0
@@ -1389,47 +1430,21 @@ jobs:
                   (c[3] - c[1] + 1) * STEP + grow
               )
 
-              private fun teamBoxes(cls: ByteArray, gw: Int, gh: Int, target: Int): List<Obj> {
-                  val found = ArrayList<IntArray>()
-                  for (c in components(cls, gw, gh, target, 10, 1200)) {
-                      val bw = c[2] - c[0] + 1
-                      val bh = c[3] - c[1] + 1
-                      if (bw < 3 || bh < 4) continue
-                      if (bh > gh / 3) continue
-                      val ratio = bh.toFloat() / bw
-                      if (ratio < 0.5f || ratio > 4.5f) continue
-                      if (greenRatio(cls, gw, gh, c, 3) < 0.25f) continue
-                      found.add(c)
-                  }
-                  found.sortByDescending { it[4] }
-                  val out = ArrayList<Obj>()
-                  for (c in found) {
-                      if (out.size >= 12) break
-                      out.add(obj(c, 8f))
-                  }
-                  return out
-              }
-
               fun analyze(px: IntArray, w: Int, h: Int, mate: Int?, opp: Int?): Detection {
                   val gw = w / STEP
                   val gh = h / STEP
-                  val cls = ByteArray(gw * gh)
+                  val n = gw * gh
+                  val cls = ByteArray(n)
+                  val mask = BooleanArray(n)
 
-                  val hasMate = mate != null
-                  val hasOpp = opp != null
-                  val mr = if (mate != null) (mate shr 16) and 255 else 0
-                  val mg = if (mate != null) (mate shr 8) and 255 else 0
-                  val mb = if (mate != null) mate and 255 else 0
-                  val orr = if (opp != null) (opp shr 16) and 255 else 0
-                  val og = if (opp != null) (opp shr 8) and 255 else 0
-                  val ob = if (opp != null) opp and 255 else 0
-                  val limit = 60 * 60
-
-                  // areas to ignore: scoreboard (top), buttons (bottom right), right edge
-                  val top = (gh * 0.08f).toInt()
-                  val ctrlX = (gw * 0.66f).toInt()
-                  val ctrlY = (gh * 0.50f).toInt()
-                  val edgeX = (gw * 0.97f).toInt()
+                  // areas to ignore: scoreboard and boards (top), buttons (bottom right), minimap, right edge
+                  val top = (gh * 0.14f).toInt()
+                  val ctrlX = (gw * 0.68f).toInt()
+                  val ctrlY = (gh * 0.38f).toInt()
+                  val edgeX = (gw * 0.965f).toInt()
+                  val mapX0 = (gw * 0.43f).toInt()
+                  val mapX1 = (gw * 0.58f).toInt()
+                  val mapY = (gh * 0.78f).toInt()
 
                   for (gy in 0 until gh) {
                       val rowBase = gy * STEP * w
@@ -1438,49 +1453,88 @@ jobs:
                           val r = (c shr 16) and 255
                           val g = (c shr 8) and 255
                           val b = c and 255
-                          var k = 0
+                          val idx = gy * gw + gx
                           if (isGreen(r, g, b)) {
-                              k = GREEN
-                          } else if (b > 170 && g > 150 && r < 120 && b - r > 90 && g - r > 60) {
-                              k = 1
-                          } else if (r > 205 && g > 205 && b > 205) {
-                              k = 2
+                              cls[idx] = GREEN.toByte()
+                              continue
+                          }
+                          val excluded = gy < top ||
+                              (gx > ctrlX && gy > ctrlY) ||
+                              gx > edgeX ||
+                              (gx >= mapX0 && gx <= mapX1 && gy > mapY)
+                          if (excluded) continue
+                          if (b > 170 && g > 160 && r < 100 && b - r > 100 && g - r > 90) {
+                              cls[idx] = 1
                           } else {
-                              if (hasMate) {
-                                  val dr = r - mr
-                                  val dg = g - mg
-                                  val db = b - mb
-                                  if (dr * dr + dg * dg + db * db < limit) k = 4
-                              }
-                              if (k == 0 && hasOpp) {
-                                  val dr = r - orr
-                                  val dg = g - og
-                                  val db = b - ob
-                                  if (dr * dr + dg * dg + db * db < limit) k = 5
-                              }
+                              mask[idx] = true
+                              if (r > 200 && g > 200 && b > 200) cls[idx] = 2
                           }
-                          if (k != 0 && k != GREEN) {
-                              if (gy < top || (gx > ctrlX && gy > ctrlY) || gx > edgeX) k = 0
-                          }
-                          cls[gy * gw + gx] = k.toByte()
                       }
                   }
 
-                  // me: the cyan marker above the player I control
-                  var me: Obj? = null
-                  var bestMe: IntArray? = null
-                  for (c in components(cls, gw, gh, 1, 3, 500)) {
-                      val cur = bestMe
-                      if (cur == null || c[4] > cur[4]) bestMe = c
+                  // ---- players: figures standing on the grass (thin lines removed) ----
+                  val opened = dilate(erode(mask, gw, gh), gw, gh)
+                  val pm = ByteArray(n)
+                  for (i in 0 until n) {
+                      if (opened[i]) pm[i] = BLOB.toByte()
                   }
-                  val bm = bestMe
-                  if (bm != null) {
-                      val mx = (bm[0] + bm[2] + 1) * STEP / 2f
-                      val my = (bm[3] + 1) * STEP + h * 0.055f
-                      me = Obj(mx, my, h * 0.07f, h * 0.14f)
+                  val blobs = ArrayList<IntArray>()
+                  for (c in components(pm, gw, gh, BLOB, 10, 1500)) {
+                      val bw = c[2] - c[0] + 1
+                      val bh = c[3] - c[1] + 1
+                      if (bw < 2 || bw > 18) continue
+                      if (bh < 5 || bh > 45) continue
+                      val ratio = bh.toFloat() / bw
+                      if (ratio < 0.8f || ratio > 7f) continue
+                      if (greenRatio(cls, gw, gh, c, 3) < 0.35f) continue
+                      blobs.add(c)
                   }
 
-                  // ball: small round white blob on grass
+                  // ---- me: the small cyan marker above my player ----
+                  var markerBox: IntArray? = null
+                  var markerScore = 0f
+                  for (c in components(cls, gw, gh, 1, 4, 120)) {
+                      val bw = c[2] - c[0] + 1
+                      val bh = c[3] - c[1] + 1
+                      if (bw < 3 || bw > 14 || bh < 3 || bh > 14) continue
+                      val fill = c[4].toFloat() / (bw * bh)
+                      if (fill < 0.3f || fill > 0.95f) continue
+                      val gr = greenRatio(cls, gw, gh, c, 2)
+                      if (gr < 0.4f) continue
+                      val score = gr + fill
+                      if (score > markerScore) {
+                          markerScore = score
+                          markerBox = c
+                      }
+                  }
+
+                  var me: Obj? = null
+                  var meIndex = -1
+                  val mk = markerBox
+                  if (mk != null) {
+                      val mcx = (mk[0] + mk[2]) / 2
+                      var bestD = 100000
+                      for (i in blobs.indices) {
+                          val b = blobs[i]
+                          val bcx = (b[0] + b[2]) / 2
+                          val dx = abs(bcx - mcx)
+                          val dy = b[1] - mk[3]
+                          if (dx <= 9 && dy >= -4 && dy <= 16) {
+                              val d = dx + abs(dy)
+                              if (d < bestD) {
+                                  bestD = d
+                                  meIndex = i
+                              }
+                          }
+                      }
+                      if (meIndex >= 0) {
+                          me = obj(blobs[meIndex], 6f)
+                      } else {
+                          me = Obj((mk[0] + mk[2] + 1) * STEP / 2f, (mk[3] + 1) * STEP + h * 0.055f, h * 0.07f, h * 0.14f)
+                      }
+                  }
+
+                  // ---- ball: small round white blob on grass ----
                   var ball: Obj? = null
                   var bestScore = 0f
                   for (c in components(cls, gw, gh, 2, 3, 80)) {
@@ -1492,7 +1546,7 @@ jobs:
                       val fill = c[4].toFloat() / (bw * bh)
                       if (fill < 0.45f) continue
                       val gr = greenRatio(cls, gw, gh, c, 2)
-                      if (gr < 0.5f) continue
+                      if (gr < 0.55f) continue
                       val score = fill + gr - abs(aspect - 1f) * 0.5f
                       if (score > bestScore) {
                           bestScore = score
@@ -1500,9 +1554,88 @@ jobs:
                       }
                   }
 
-                  val mates = if (hasMate) teamBoxes(cls, gw, gh, 4) else ArrayList<Obj>()
-                  val opps = if (hasOpp) teamBoxes(cls, gw, gh, 5) else ArrayList<Obj>()
-                  return Detection(me, ball, mates, opps)
+                  // ---- team of each player: which shirt colour fits best ----
+                  val hasMate = mate != null
+                  val hasOpp = opp != null
+                  val mr = if (mate != null) (mate shr 16) and 255 else 0
+                  val mg = if (mate != null) (mate shr 8) and 255 else 0
+                  val mb = if (mate != null) mate and 255 else 0
+                  val orr = if (opp != null) (opp shr 16) and 255 else 0
+                  val og = if (opp != null) (opp shr 8) and 255 else 0
+                  val ob = if (opp != null) opp and 255 else 0
+                  val limit = 76 * 76
+
+                  // average colour of each player's torso
+                  val feats = ArrayList<IntArray>()
+                  for (c in blobs) {
+                      val hh = c[3] - c[1] + 1
+                      val ya = c[1] + (hh * 0.2f).toInt()
+                      val yb = c[1] + (hh * 0.6f).toInt()
+                      var sr = 0
+                      var sg = 0
+                      var sb = 0
+                      var cnt = 0
+                      for (y in ya..yb) {
+                          for (x in c[0]..c[2]) {
+                              if (pm[y * gw + x].toInt() != BLOB) continue
+                              val col = px[(y * STEP) * w + x * STEP]
+                              sr += (col shr 16) and 255
+                              sg += (col shr 8) and 255
+                              sb += col and 255
+                              cnt++
+                          }
+                      }
+                      if (cnt == 0) {
+                          feats.add(intArrayOf(-1, 0, 0))
+                      } else {
+                          feats.add(intArrayOf(sr / cnt, sg / cnt, sb / cnt))
+                      }
+                  }
+
+                  val mates = ArrayList<Obj>()
+                  val opps = ArrayList<Obj>()
+                  val others = ArrayList<Obj>()
+                  val meF: IntArray? = if (meIndex >= 0) feats[meIndex] else null
+                  for (i in blobs.indices) {
+                      if (i == meIndex) continue
+                      val box = obj(blobs[i], 6f)
+                      val f = feats[i]
+                      if (f[0] < 0) {
+                          others.add(box)
+                      } else if (meF != null && meF[0] >= 0) {
+                          // teammates have a shirt like mine, everyone else is an opponent
+                          val dr = f[0] - meF[0]
+                          val dg = f[1] - meF[1]
+                          val db = f[2] - meF[2]
+                          if (dr * dr + dg * dg + db * db < limit) mates.add(box) else opps.add(box)
+                      } else if (hasMate || hasOpp) {
+                          // my player not found: use the colours picked by hand
+                          var dm = Int.MAX_VALUE
+                          var dop = Int.MAX_VALUE
+                          if (hasMate) {
+                              val dr = f[0] - mr
+                              val dg = f[1] - mg
+                              val db = f[2] - mb
+                              dm = dr * dr + dg * dg + db * db
+                          }
+                          if (hasOpp) {
+                              val dr = f[0] - orr
+                              val dg = f[1] - og
+                              val db = f[2] - ob
+                              dop = dr * dr + dg * dg + db * db
+                          }
+                          if (dm < 10000 && dm <= dop) {
+                              mates.add(box)
+                          } else if (dop < 10000) {
+                              opps.add(box)
+                          } else {
+                              others.add(box)
+                          }
+                      } else {
+                          others.add(box)
+                      }
+                  }
+                  return Detection(me, ball, mates, opps, others)
               }
           }
 
@@ -1528,6 +1661,7 @@ jobs:
               override fun onDraw(canvas: Canvas) {
                   val d = det
                   if (d != null) {
+                      for (o in d.others) box(canvas, o, 0xFFBDBDBD.toInt())
                       for (o in d.mates) box(canvas, o, 0xFFFFEB3B.toInt())
                       for (o in d.opps) box(canvas, o, 0xFFFF1744.toInt())
                       val b = d.ball
