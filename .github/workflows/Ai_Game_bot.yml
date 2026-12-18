@@ -1,5 +1,4 @@
-
-  name: Build APK
+name: Build APK
 on:
   push:
   workflow_dispatch:
@@ -77,6 +76,8 @@ jobs:
           cat > 'app/src/main/AndroidManifest.xml' <<'GAMEAI_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
 
               <application
                   android:allowBackup="false"
@@ -252,6 +253,8 @@ jobs:
           import android.widget.Toast
           import java.util.concurrent.Executors
           import kotlin.math.abs
+          import kotlin.math.hypot
+          import kotlin.random.Random
 
           class TapService : AccessibilityService() {
 
@@ -268,6 +271,9 @@ jobs:
               private val worker = Executors.newSingleThreadExecutor()
               private var eyesOn = false
               private var debugView: DebugView? = null
+              private var eyesFails = 0
+              private var aiOn = false
+              private var aiCount = 0
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
@@ -281,6 +287,7 @@ jobs:
 
               override fun onUnbind(intent: Intent?): Boolean {
                   stopEyes()
+                  stopAi()
                   hideBubble()
                   instance = null
                   return super.onUnbind(intent)
@@ -425,6 +432,7 @@ jobs:
 
               private fun hideBubble() {
                   stopEyes()
+                  stopAi()
                   removeOverlay(root)
                   root = null
                   panel = null
@@ -479,7 +487,11 @@ jobs:
                   })
                   l.addView(item("● Record new combo") { startRecording() })
                   l.addView(item("⚙ Calibrate buttons (optional)") { startCalibration() })
-                  l.addView(item(if (eyesOn) "Eyes: ON  (tap to turn off)" else "Eyes: OFF  (tap to turn on)") {
+                  l.addView(item(if (aiOn) "AI Play: ON  (tap to stop)" else "AI Play: OFF  (tap to start)") {
+                      panel?.visibility = View.GONE
+                      if (aiOn) stopAi() else startAi()
+                  })
+                  l.addView(item(if (eyesOn) "Eyes (basic): ON  (tap to turn off)" else "Eyes (basic): OFF  (tap to turn on)") {
                       panel?.visibility = View.GONE
                       if (eyesOn) stopEyes() else startEyes()
                   })
@@ -682,6 +694,7 @@ jobs:
                       return
                   }
                   if (eyesOn) return
+                  if (aiOn) stopAi()
                   val dv = DebugView(this)
                   val p = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT,
@@ -693,6 +706,9 @@ jobs:
                           WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                       PixelFormat.TRANSLUCENT
                   )
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                  }
                   wm.addView(dv, p)
                   debugView = dv
                   eyesOn = true
@@ -712,6 +728,7 @@ jobs:
                   grabFrame({ px, w, h ->
                       val det = Vision.analyze(px, w, h, mate, opp)
                       uiHandler.post {
+                          eyesFails = 0
                           val dv = debugView
                           if (dv != null) {
                               dv.det = det
@@ -722,15 +739,16 @@ jobs:
                                   "   Unsure: " + det.others.size
                               dv.invalidate()
                           }
-                          uiHandler.postDelayed({ eyesTick() }, 120L)
+                          uiHandler.postDelayed({ eyesTick() }, 220L)
                       }
                   }, {
+                      eyesFails++
                       val dv = debugView
-                      if (dv != null) {
-                          dv.status = "No screenshot (needs Android 11+)"
+                      if (dv != null && eyesFails >= 6) {
+                          dv.status = "Screenshot keeps failing (Android 11+ and Accessibility needed)"
                           dv.invalidate()
                       }
-                      uiHandler.postDelayed({ eyesTick() }, 200L)
+                      uiHandler.postDelayed({ eyesTick() }, 150L)
                   })
               }
 
@@ -764,6 +782,175 @@ jobs:
                           }
                       }
                   }
+              }
+
+              // ---------- AI play (Gemini) ----------
+
+              private fun startAi() {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                      Toast.makeText(this, "AI Play needs Android 11 or newer", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (AiStore.key(this).isEmpty()) {
+                      Toast.makeText(this, "Open the Game AI app and paste your Gemini key first", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (aiOn) return
+                  if (eyesOn) stopEyes()
+                  val dv = DebugView(this)
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                  }
+                  wm.addView(dv, p)
+                  debugView = dv
+                  dv.status = "AI starting..."
+                  dv.invalidate()
+                  aiCount = 0
+                  aiOn = true
+                  aiTick()
+              }
+
+              private fun stopAi() {
+                  aiOn = false
+                  removeOverlay(debugView)
+                  debugView = null
+              }
+
+              private fun aiTick() {
+                  if (!aiOn) return
+                  val key = AiStore.key(this)
+                  val model = AiStore.model(this)
+                  val gap = AiStore.intervalMs(this)
+                  grabFrame({ px, w, h ->
+                      try {
+                          val jpeg = Gemini.encode(px, w, h)
+                          val text = Gemini.ask(key, model, jpeg)
+                          val res = Gemini.parse(text)
+                          uiHandler.post { onAiResult(res, w, h, gap) }
+                      } catch (e: Exception) {
+                          val msg = e.message ?: "error"
+                          uiHandler.post { onAiError(msg, gap) }
+                      }
+                  }, {
+                      onAiError("screenshot failed", 1500L)
+                  })
+              }
+
+              private fun onAiError(msg: String, gap: Long) {
+                  if (!aiOn) return
+                  val dv = debugView
+                  if (dv != null) {
+                      dv.status = "AI problem (retrying)"
+                      dv.note = msg.take(90)
+                      dv.invalidate()
+                  }
+                  val wait = if (msg.contains("429")) maxOf(gap, 15000L) else gap
+                  uiHandler.postDelayed({ aiTick() }, wait)
+              }
+
+              private fun onAiResult(r: AiResult, w: Int, h: Int, gap: Long) {
+                  if (!aiOn) return
+                  aiCount++
+                  val dv = debugView
+                  if (dv != null) {
+                      val pw = h * 0.07f
+                      val ph = h * 0.14f
+                      val mates = ArrayList<Obj>()
+                      for (p in r.mates) mates.add(Obj(p.x / 1000f * w, p.y / 1000f * h, pw, ph))
+                      val opps = ArrayList<Obj>()
+                      for (p in r.opps) opps.add(Obj(p.x / 1000f * w, p.y / 1000f * h, pw, ph))
+                      val m = r.me
+                      val b = r.ball
+                      val meObj: Obj? = if (m != null) Obj(m.x / 1000f * w, m.y / 1000f * h, pw, ph) else null
+                      val ballObj: Obj? = if (b != null) Obj(b.x / 1000f * w, b.y / 1000f * h, h * 0.05f, h * 0.05f) else null
+                      dv.det = Detection(meObj, ballObj, mates, opps, ArrayList<Obj>())
+                      dv.status = "AI #" + aiCount + ": " + r.action + (if (r.iHaveBall) "  (I have the ball)" else "")
+                      dv.note = r.reason
+                      dv.invalidate()
+                  }
+                  doAction(r, w, h)
+                  uiHandler.postDelayed({ aiTick() }, gap)
+              }
+
+              private fun byName(list: List<Combo>, name: String): Combo? {
+                  for (c in list) {
+                      if (c.name == name) return c
+                  }
+                  return null
+              }
+
+              private fun runStick(name: String, lay: Layout, dx: Float, dy: Float, ms: Long, sprint: Boolean): Combo {
+                  val big = lay.h * 0.20f
+                  val steps = ArrayList<Step>()
+                  steps.add(Step(0L, lay.leftX, lay.leftY, lay.leftX + dx * big, lay.leftY + dy * big, ms))
+                  if (sprint) {
+                      steps.add(Step(0L, lay.dashX, lay.dashY, lay.dashX, lay.dashY, ms + 100L))
+                  }
+                  return Combo(name, steps)
+              }
+
+              private fun doAction(r: AiResult, w: Int, h: Int) {
+                  val lay = currentLayout()
+                  val facing = if (r.attackRight) 0 else 1
+                  val fx = if (r.attackRight) 1f else -1f
+
+                  // direction towards the ball when both are known, otherwise the AI's own direction
+                  var bx = r.dirX
+                  var by = r.dirY
+                  val me = r.me
+                  val ball = r.ball
+                  if (me != null && ball != null) {
+                      bx = (ball.x - me.x) / 1000f * w
+                      by = (ball.y - me.y) / 1000f * h
+                  }
+                  val blen = hypot(bx, by)
+                  if (blen > 1f) {
+                      bx /= blen
+                      by /= blen
+                  } else {
+                      bx = fx
+                      by = 0f
+                  }
+
+                  // direction the AI wants to run
+                  var rx = r.dirX
+                  var ry = r.dirY
+                  val rlen = hypot(rx, ry)
+                  if (rlen > 0.1f) {
+                      rx /= rlen
+                      ry /= rlen
+                  } else {
+                      rx = fx
+                      ry = 0f
+                  }
+
+                  val basics = Presets.basics(lay, facing)
+                  val combo: Combo? = when (r.action) {
+                      "shoot" -> byName(basics, "Shoot")
+                      "pass" -> byName(basics, "Pass")
+                      "through_pass" -> byName(basics, "Through pass")
+                      "tackle" -> byName(basics, "Tackle")
+                      "switch_player" -> byName(basics, "Switch player")
+                      "skill_move" -> {
+                          val skills = Presets.skills(lay, facing)
+                          skills[Random.nextInt(skills.size)]
+                      }
+                      "sprint_forward" -> runStick("Sprint", lay, rx, ry, 1200L, true)
+                      "press" -> runStick("Press", lay, bx, by, 900L, true)
+                      "move_to_ball" -> runStick("Chase", lay, bx, by, 900L, false)
+                      else -> null
+                  }
+                  if (combo != null) play(combo)
               }
 
               // ---------- calibration (optional) ----------
@@ -892,6 +1079,28 @@ jobs:
                   return t
               }
 
+              private fun field(hint: String, value: String): EditText {
+                  val e = EditText(this)
+                  e.hint = hint
+                  e.setText(value)
+                  e.setTextColor(Color.WHITE)
+                  e.setHintTextColor(0xFF757575.toInt())
+                  e.textSize = 15f
+                  e.isSingleLine = true
+                  e.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  val d = GradientDrawable()
+                  d.setColor(0xFF1E1E1E.toInt())
+                  d.cornerRadius = dp(10).toFloat()
+                  e.background = d
+                  val lp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.topMargin = dp(10)
+                  e.layoutParams = lp
+                  return e
+              }
+
               private fun build() {
                   content.removeAllViews()
                   content.addView(text("Game AI", 30f, Color.WHITE))
@@ -915,6 +1124,22 @@ jobs:
 
                   content.addView(button("Open Accessibility settings", 0xFF424242.toInt()) {
                       startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  })
+
+                  val aiHead = text("AI brain (Gemini)", 20f, Color.WHITE)
+                  aiHead.setPadding(0, dp(28), 0, dp(4))
+                  content.addView(aiHead)
+                  content.addView(text("Get a free key at aistudio.google.com/apikey, paste it here and save. Then use AI Play in the bubble menu. Screenshots of your game are sent to Google while AI Play is on.", 13f, 0xFF9E9E9E.toInt()))
+                  val keyBox = field("Paste Gemini API key", AiStore.key(this))
+                  val modelBox = field("Model name", AiStore.model(this))
+                  val gapBox = field("Seconds between decisions", (AiStore.intervalMs(this) / 1000L).toString())
+                  content.addView(keyBox)
+                  content.addView(modelBox)
+                  content.addView(gapBox)
+                  content.addView(button("Save AI settings", 0xFF43A047.toInt()) {
+                      val secs = gapBox.text.toString().trim().toLongOrNull() ?: 3L
+                      AiStore.save(this, keyBox.text.toString().trim(), modelBox.text.toString().trim(), secs * 1000L)
+                      Toast.makeText(this, "AI settings saved", Toast.LENGTH_SHORT).show()
                   })
 
                   val head = text("My combos", 20f, Color.WHITE)
@@ -1011,11 +1236,11 @@ jobs:
 
               // Button positions measured from the eFootball Classic layout (landscape).
               fun defaultLayout(w: Float, h: Float): Layout = Layout(
-                  0.255f * w, 0.60f * h,
-                  0.834f * w, 0.847f * h,
-                  0.716f * w, 0.863f * h,
-                  0.842f * w, 0.588f * h,
-                  0.741f * w, 0.643f * h,
+                  0.211f * w, 0.646f * h,
+                  0.878f * w, 0.803f * h,
+                  0.761f * w, 0.822f * h,
+                  0.886f * w, 0.544f * h,
+                  0.786f * w, 0.600f * h,
                   h
               )
 
@@ -1092,6 +1317,8 @@ jobs:
                       Combo("Through pass", listOf(tap(l.throughX, l.throughY, 0L))),
                       Combo("Cross (flick Pass up)", listOf(slide(l.passX, l.passY, 0f, -1f, d, 0L, 100L))),
                       Combo("Shoot", listOf(tap(l.shootX, l.shootY, 0L))),
+                      Combo("Tackle", listOf(tap(l.shootX, l.shootY, 0L))),
+                      Combo("Switch player", listOf(tap(l.passX, l.passY, 0L))),
                       Combo("Stunning shot (flick right)", listOf(slide(l.shootX, l.shootY, 1f, 0f, d, 0L, 100L))),
                       Combo("Stunning shot (flick left)", listOf(slide(l.shootX, l.shootY, -1f, 0f, d, 0L, 100L))),
                       Combo("Chip shot (flick up)", listOf(slide(l.shootX, l.shootY, 0f, -1f, d, 0L, 100L))),
@@ -1537,7 +1764,9 @@ jobs:
                   // ---- ball: small round white blob on grass ----
                   var ball: Obj? = null
                   var bestScore = 0f
-                  for (c in components(cls, gw, gh, 2, 3, 80)) {
+                  val whites = components(cls, gw, gh, 2, 2, 120)
+                  for (c in whites) {
+                      if (c[4] < 3 || c[4] > 80) continue
                       val bw = c[2] - c[0] + 1
                       val bh = c[3] - c[1] + 1
                       if (bw > 14 || bh > 14) continue
@@ -1547,6 +1776,15 @@ jobs:
                       if (fill < 0.45f) continue
                       val gr = greenRatio(cls, gw, gh, c, 2)
                       if (gr < 0.55f) continue
+                      // letters of player names come in a row: skip blobs that have white neighbours on the same line
+                      var near = 0
+                      for (o in whites) {
+                          if (o === c) continue
+                          val ddx = abs((o[0] + o[2]) / 2 - (c[0] + c[2]) / 2)
+                          val ddy = abs((o[1] + o[3]) / 2 - (c[1] + c[3]) / 2)
+                          if (ddx <= 14 && ddy <= 4) near++
+                      }
+                      if (near >= 2) continue
                       val score = fill + gr - abs(aspect - 1f) * 0.5f
                       if (score > bestScore) {
                           bestScore = score
@@ -1642,6 +1880,7 @@ jobs:
           class DebugView(ctx: Context) : View(ctx) {
               var det: Detection? = null
               var status: String = ""
+              var note: String = ""
               private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
               private val text = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -1659,6 +1898,10 @@ jobs:
               }
 
               override fun onDraw(canvas: Canvas) {
+                  // the window can start a little inside the screen (camera notch), so draw in screen coordinates
+                  val loc = IntArray(2)
+                  getLocationOnScreen(loc)
+                  canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
                   val d = det
                   if (d != null) {
                       for (o in d.others) box(canvas, o, 0xFFBDBDBD.toInt())
@@ -1670,6 +1913,193 @@ jobs:
                       if (m != null) box(canvas, m, 0xFFFF00FF.toInt())
                   }
                   canvas.drawText(status, 24f, 60f, text)
+                  canvas.drawText(note, 24f, 104f, text)
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/Brain.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object AiStore {
+              private const val PREFS = "ai"
+              const val DEFAULT_MODEL = "gemini-flash-lite-latest"
+
+              fun key(ctx: Context): String =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("key", "") ?: ""
+
+              fun model(ctx: Context): String {
+                  val m = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+                  return if (m.isBlank()) DEFAULT_MODEL else m.trim()
+              }
+
+              fun intervalMs(ctx: Context): Long =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("gap", 3000L).coerceAtLeast(1500L)
+
+              fun save(ctx: Context, key: String, model: String, gapMs: Long) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putString("key", key)
+                      .putString("model", model)
+                      .putLong("gap", gapMs)
+                      .apply()
+              }
+          }
+
+          data class AiPoint(val x: Float, val y: Float)
+
+          data class AiResult(
+              val me: AiPoint?,
+              val ball: AiPoint?,
+              val iHaveBall: Boolean,
+              val attackRight: Boolean,
+              val mates: List<AiPoint>,
+              val opps: List<AiPoint>,
+              val action: String,
+              val dirX: Float,
+              val dirY: Float,
+              val reason: String
+          )
+
+          object Gemini {
+              private const val PROMPT = """You are the eyes and brain of a bot that plays eFootball (a football game) on a phone. The picture is one frame of the match in landscape view.
+          Coordinates: x goes from 0 (left edge) to 1000 (right edge), y goes from 0 (top) to 1000 (bottom).
+          Facts about the picture:
+          - The player I control has a small cyan triangle above his head.
+          - My team and the opponent team wear different kits.
+          - The round buttons at the bottom right are the game controls, not players. If they say Pass, Through, Shoot and Dash then I HAVE the ball. If they say Tackle, Match-up, Switch and Dash and Pressure then I do NOT have the ball.
+          - Ignore the scoreboard, the minimap and the buttons when you look for players.
+          Reply with ONLY one JSON object, no other text, like this example:
+          {"me":{"x":500,"y":500},"ball":{"x":520,"y":510},"i_have_ball":true,"attack_direction":"right","teammates":[{"x":600,"y":400}],"opponents":[{"x":560,"y":520}],"action":"sprint_forward","move_dir":{"x":1.0,"y":0.0},"reason":"open space ahead"}
+          Use null for ball if you cannot see it. List every player you can see (at most 10 per team). attack_direction is the side of the screen where the goal my team attacks is.
+          action must be exactly one of: shoot, pass, through_pass, sprint_forward, skill_move, tackle, press, move_to_ball, switch_player, wait.
+          How to choose the action:
+          If i_have_ball is true:
+          - shoot when my player is close to the opponent goal (inside or just outside the penalty area) and not blocked.
+          - skill_move when an opponent is very close in front of me.
+          - pass when a teammate is clearly open and further forward than me.
+          - through_pass when a teammate is running into space far ahead.
+          - otherwise sprint_forward toward the opponent goal, avoiding defenders.
+          If i_have_ball is false:
+          - tackle when the opponent with the ball is very close to me.
+          - press when the opponent with the ball is nearby.
+          - switch_player when the ball is far from me and another of my players is closer to it.
+          - otherwise move_to_ball.
+          move_dir is the screen direction my player should run (x to the right, y down), about length 1. For move actions aim toward the ball or toward the opponent goal.
+          reason is at most 10 words."""
+
+              fun encode(px: IntArray, w: Int, h: Int): ByteArray {
+                  val bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+                  val sw = 960
+                  val sh = h * sw / w
+                  val small = Bitmap.createScaledBitmap(bmp, sw, sh, true)
+                  val out = ByteArrayOutputStream()
+                  small.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                  bmp.recycle()
+                  small.recycle()
+                  return out.toByteArray()
+              }
+
+              fun ask(key: String, model: String, jpeg: ByteArray): String {
+                  val parts = JSONArray()
+                  parts.put(JSONObject().put("text", PROMPT))
+                  val inline = JSONObject()
+                  inline.put("mimeType", "image/jpeg")
+                  inline.put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+                  parts.put(JSONObject().put("inlineData", inline))
+                  val content = JSONObject().put("parts", parts)
+                  val gen = JSONObject()
+                  gen.put("temperature", 0.2)
+                  gen.put("responseMimeType", "application/json")
+                  val body = JSONObject()
+                  body.put("contents", JSONArray().put(content))
+                  body.put("generationConfig", gen)
+
+                  val url = URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent")
+                  val conn = url.openConnection() as HttpURLConnection
+                  try {
+                      conn.requestMethod = "POST"
+                      conn.connectTimeout = 10000
+                      conn.readTimeout = 30000
+                      conn.doOutput = true
+                      conn.setRequestProperty("Content-Type", "application/json")
+                      conn.setRequestProperty("x-goog-api-key", key)
+                      conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                      val code = conn.responseCode
+                      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                      val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                      if (code !in 200..299) {
+                          throw Exception("HTTP " + code + ": " + text.take(200))
+                      }
+                      val root = JSONObject(text)
+                      val cands = root.optJSONArray("candidates")
+                      if (cands == null || cands.length() == 0) {
+                          throw Exception("No answer from the AI (blocked?)")
+                      }
+                      val ps = cands.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
+                      if (ps == null) {
+                          throw Exception("Empty answer from the AI")
+                      }
+                      val sb = StringBuilder()
+                      for (i in 0 until ps.length()) {
+                          sb.append(ps.getJSONObject(i).optString("text", ""))
+                      }
+                      return sb.toString()
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+
+              private fun pt(o: JSONObject?): AiPoint? {
+                  if (o == null) return null
+                  val x = o.optDouble("x", Double.NaN)
+                  val y = o.optDouble("y", Double.NaN)
+                  if (x.isNaN() || y.isNaN()) return null
+                  return AiPoint(x.toFloat().coerceIn(0f, 1000f), y.toFloat().coerceIn(0f, 1000f))
+              }
+
+              private fun pts(a: JSONArray?): List<AiPoint> {
+                  val out = ArrayList<AiPoint>()
+                  if (a == null) return out
+                  for (i in 0 until a.length()) {
+                      val p = pt(a.optJSONObject(i))
+                      if (p != null && out.size < 12) out.add(p)
+                  }
+                  return out
+              }
+
+              fun parse(raw: String): AiResult {
+                  val t = raw.trim()
+                  val a = t.indexOf('{')
+                  val b = t.lastIndexOf('}')
+                  if (a < 0 || b <= a) {
+                      throw Exception("AI did not return JSON: " + t.take(80))
+                  }
+                  val o = JSONObject(t.substring(a, b + 1))
+                  val dir = o.optJSONObject("move_dir")
+                  val dx = (dir?.optDouble("x", 0.0) ?: 0.0).toFloat()
+                  val dy = (dir?.optDouble("y", 0.0) ?: 0.0).toFloat()
+                  return AiResult(
+                      pt(o.optJSONObject("me")),
+                      pt(o.optJSONObject("ball")),
+                      o.optBoolean("i_have_ball", false),
+                      o.optString("attack_direction", "right").lowercase() != "left",
+                      pts(o.optJSONArray("teammates")),
+                      pts(o.optJSONArray("opponents")),
+                      o.optString("action", "wait").trim().lowercase(),
+                      dx,
+                      dy,
+                      o.optString("reason", "")
+                  )
               }
           }
           GAMEAI_EOF
