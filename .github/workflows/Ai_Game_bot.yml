@@ -62,6 +62,21 @@ jobs:
                   versionName = "1.0"
               }
 
+              signingConfigs {
+                  create("gameai") {
+                      storeFile = file("gameai.p12")
+                      storePassword = "gameai123"
+                      keyAlias = "gameai"
+                      keyPassword = "gameai123"
+                  }
+              }
+
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("gameai")
+                  }
+              }
+
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
@@ -274,6 +289,7 @@ jobs:
               private var eyesFails = 0
               private var aiOn = false
               private var aiCount = 0
+              private var aiStart = 0L
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
@@ -831,10 +847,12 @@ jobs:
                   val key = AiStore.key(this)
                   val model = AiStore.model(this)
                   val gap = AiStore.intervalMs(this)
+                  val players = AiStore.players(this)
+                  aiStart = SystemClock.uptimeMillis()
                   grabFrame({ px, w, h ->
                       try {
                           val jpeg = Gemini.encode(px, w, h)
-                          val text = Gemini.ask(key, model, jpeg)
+                          val text = Gemini.ask(key, model, jpeg, players)
                           val res = Gemini.parse(text)
                           uiHandler.post { onAiResult(res, w, h, gap) }
                       } catch (e: Exception) {
@@ -878,7 +896,8 @@ jobs:
                       dv.note = r.reason
                       dv.invalidate()
                   }
-                  doAction(r, w, h)
+                  val moveMs = (SystemClock.uptimeMillis() - aiStart + gap).coerceIn(1000L, 3500L)
+                  doAction(r, w, h, moveMs)
                   uiHandler.postDelayed({ aiTick() }, gap)
               }
 
@@ -899,7 +918,7 @@ jobs:
                   return Combo(name, steps)
               }
 
-              private fun doAction(r: AiResult, w: Int, h: Int) {
+              private fun doAction(r: AiResult, w: Int, h: Int, moveMs: Long) {
                   val lay = currentLayout()
                   val facing = if (r.attackRight) 0 else 1
                   val fx = if (r.attackRight) 1f else -1f
@@ -945,9 +964,9 @@ jobs:
                           val skills = Presets.skills(lay, facing)
                           skills[Random.nextInt(skills.size)]
                       }
-                      "sprint_forward" -> runStick("Sprint", lay, rx, ry, 1200L, true)
-                      "press" -> runStick("Press", lay, bx, by, 900L, true)
-                      "move_to_ball" -> runStick("Chase", lay, bx, by, 900L, false)
+                      "sprint_forward" -> runStick("Sprint", lay, rx, ry, moveMs, true)
+                      "press" -> runStick("Press", lay, bx, by, moveMs, true)
+                      "move_to_ball" -> runStick("Chase", lay, bx, by, moveMs, false)
                       else -> null
                   }
                   if (combo != null) play(combo)
@@ -1132,14 +1151,19 @@ jobs:
                   content.addView(text("Get a free key at aistudio.google.com/apikey, paste it here and save. Then use AI Play in the bubble menu. Screenshots of your game are sent to Google while AI Play is on.", 13f, 0xFF9E9E9E.toInt()))
                   val keyBox = field("Paste Gemini API key", AiStore.key(this))
                   val modelBox = field("Model name", AiStore.model(this))
-                  val gapBox = field("Seconds between decisions", (AiStore.intervalMs(this) / 1000L).toString())
+                  val gapBox = field("Seconds between decisions", (AiStore.intervalMs(this) / 1000.0).toString())
                   content.addView(keyBox)
                   content.addView(modelBox)
                   content.addView(gapBox)
                   content.addView(button("Save AI settings", 0xFF43A047.toInt()) {
-                      val secs = gapBox.text.toString().trim().toLongOrNull() ?: 3L
-                      AiStore.save(this, keyBox.text.toString().trim(), modelBox.text.toString().trim(), secs * 1000L)
+                      val secs = gapBox.text.toString().trim().toDoubleOrNull() ?: 2.0
+                      AiStore.save(this, keyBox.text.toString().trim(), modelBox.text.toString().trim(), (secs * 1000.0).toLong())
                       Toast.makeText(this, "AI settings saved", Toast.LENGTH_SHORT).show()
+                  })
+
+                  content.addView(button(if (AiStore.players(this)) "Show all players: ON (slower)" else "Show all players: OFF (faster)", 0xFF424242.toInt()) {
+                      AiStore.setPlayers(this, !AiStore.players(this))
+                      build()
                   })
 
                   val head = text("My combos", 20f, Color.WHITE)
@@ -1944,7 +1968,14 @@ jobs:
               }
 
               fun intervalMs(ctx: Context): Long =
-                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("gap", 3000L).coerceAtLeast(1500L)
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("gap", 2000L).coerceAtLeast(1000L)
+
+              fun players(ctx: Context): Boolean =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("players", false)
+
+              fun setPlayers(ctx: Context, v: Boolean) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("players", v).apply()
+              }
 
               fun save(ctx: Context, key: String, model: String, gapMs: Long) {
                   ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -1971,7 +2002,7 @@ jobs:
           )
 
           object Gemini {
-              private const val PROMPT = """You are the eyes and brain of a bot that plays eFootball (a football game) on a phone. The picture is one frame of the match in landscape view.
+              private const val HEAD = """You are the eyes and brain of a bot that plays eFootball (a football game) on a phone. The picture is one frame of the match in landscape view.
           Coordinates: x goes from 0 (left edge) to 1000 (right edge), y goes from 0 (top) to 1000 (bottom).
           Facts about the picture:
           - The player I control has a small cyan triangle above his head.
@@ -1979,9 +2010,17 @@ jobs:
           - The round buttons at the bottom right are the game controls, not players. If they say Pass, Through, Shoot and Dash then I HAVE the ball. If they say Tackle, Match-up, Switch and Dash and Pressure then I do NOT have the ball.
           - Ignore the scoreboard, the minimap and the buttons when you look for players.
           Reply with ONLY one JSON object, no other text, like this example:
-          {"me":{"x":500,"y":500},"ball":{"x":520,"y":510},"i_have_ball":true,"attack_direction":"right","teammates":[{"x":600,"y":400}],"opponents":[{"x":560,"y":520}],"action":"sprint_forward","move_dir":{"x":1.0,"y":0.0},"reason":"open space ahead"}
+          """
+
+              private const val EX_SHORT = """{"me":{"x":500,"y":500},"ball":{"x":520,"y":510},"i_have_ball":true,"attack_direction":"right","action":"sprint_forward","move_dir":{"x":1.0,"y":0.0},"reason":"open space ahead"}
+          Use null for ball if you cannot see it. Do not list the other players. attack_direction is the side of the screen where the goal my team attacks is.
+          """
+
+              private const val EX_FULL = """{"me":{"x":500,"y":500},"ball":{"x":520,"y":510},"i_have_ball":true,"attack_direction":"right","teammates":[{"x":600,"y":400}],"opponents":[{"x":560,"y":520}],"action":"sprint_forward","move_dir":{"x":1.0,"y":0.0},"reason":"open space ahead"}
           Use null for ball if you cannot see it. List every player you can see (at most 10 per team). attack_direction is the side of the screen where the goal my team attacks is.
-          action must be exactly one of: shoot, pass, through_pass, sprint_forward, skill_move, tackle, press, move_to_ball, switch_player, wait.
+          """
+
+              private const val RULES = """action must be exactly one of: shoot, pass, through_pass, sprint_forward, skill_move, tackle, press, move_to_ball, switch_player, wait.
           How to choose the action:
           If i_have_ball is true:
           - shoot when my player is close to the opponent goal (inside or just outside the penalty area) and not blocked.
@@ -1995,23 +2034,26 @@ jobs:
           - switch_player when the ball is far from me and another of my players is closer to it.
           - otherwise move_to_ball.
           move_dir is the screen direction my player should run (x to the right, y down), about length 1. For move actions aim toward the ball or toward the opponent goal.
-          reason is at most 10 words."""
+          reason is at most 8 words."""
+
+              private fun prompt(players: Boolean): String =
+                  HEAD + (if (players) EX_FULL else EX_SHORT) + RULES
 
               fun encode(px: IntArray, w: Int, h: Int): ByteArray {
                   val bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
-                  val sw = 960
+                  val sw = 800
                   val sh = h * sw / w
                   val small = Bitmap.createScaledBitmap(bmp, sw, sh, true)
                   val out = ByteArrayOutputStream()
-                  small.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                  small.compress(Bitmap.CompressFormat.JPEG, 60, out)
                   bmp.recycle()
                   small.recycle()
                   return out.toByteArray()
               }
 
-              fun ask(key: String, model: String, jpeg: ByteArray): String {
+              fun ask(key: String, model: String, jpeg: ByteArray, players: Boolean): String {
                   val parts = JSONArray()
-                  parts.put(JSONObject().put("text", PROMPT))
+                  parts.put(JSONObject().put("text", prompt(players)))
                   val inline = JSONObject()
                   inline.put("mimeType", "image/jpeg")
                   inline.put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))
@@ -2103,6 +2145,9 @@ jobs:
               }
           }
           GAMEAI_EOF
+      - name: Write signing key
+        run: |
+          echo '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' | base64 -d > app/gameai.p12
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
